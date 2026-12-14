@@ -59,13 +59,6 @@ struct RequestData {
 impl RequestData {
     /// Returns `true` if the request is done.
     fn push(&mut self, response: Result<Envelope, RequestError>) -> bool {
-        // Extra responses (in `any` case).
-        if self.remainder == 0 {
-            // TODO: move to `ResponseToken` to avoid sending extra responses over network.
-            debug_assert!(!self.collect_all);
-            return false;
-        }
-
         self.remainder -= 1;
 
         if self.collect_all {
@@ -113,22 +106,21 @@ impl RequestTable {
         book: AddressBook,
         trace_id: TraceId,
         collect_all: bool,
-    ) -> ResponseToken {
-        let mut requests = self.requests.lock();
-        let request_id = requests.insert(RequestData {
+    ) -> (PendingRequest<'_>, ResponseToken) {
+        let request_id = self.requests.lock().insert(RequestData {
             remainder: 1,
             responses: Responses::new(),
             collect_all,
         });
-        ResponseToken::new(self.owner, request_id, trace_id, book)
+        let pending = PendingRequest {
+            table: self,
+            id: Some(request_id),
+        };
+        let token = ResponseToken::new(self.owner, request_id, trace_id, book);
+        (pending, token)
     }
 
-    pub(crate) fn cancel_request(&self, request_id: RequestId) {
-        let mut requests = self.requests.lock();
-        requests.remove(request_id);
-    }
-
-    pub(crate) async fn wait(&self, request_id: RequestId) -> Responses {
+    async fn wait(&self, request_id: RequestId) -> Responses {
         loop {
             let waiting = self.notifier.notified();
 
@@ -154,14 +146,47 @@ impl RequestTable {
         let data = ward!(token.data.take());
         let mut requests = self.requests.lock();
 
-        // `None` here means the request was with `collect_all = false` and
-        // the response has been recieved already.
+        // The requester may have stopped waiting or already collected an Any response.
         let request = ward!(requests.get_mut(data.request_id));
 
+        // Extra responses (in `any` case).
+        if request.remainder == 0 {
+            // TODO: move to `ResponseToken` to avoid sending extra responses over network.
+            debug_assert!(!request.collect_all);
+            return;
+        }
+
         if request.push(response) {
+            // Waking a task can drop another pending request on this actor.
+            drop(requests);
             // Actors can perform multiple requests in parallel using different
             // wakers, so we should wake all possible wakers up.
             self.notifier.notify_waiters();
+        }
+    }
+}
+
+/// Owns the request slot across both dispatch and response collection.
+#[must_use]
+pub(crate) struct PendingRequest<'a> {
+    table: &'a RequestTable,
+    id: Option<RequestId>,
+}
+
+impl PendingRequest<'_> {
+    pub(crate) async fn wait(mut self) -> Responses {
+        let responses = self.table.wait(self.id.unwrap()).await;
+        self.id = None;
+        responses
+    }
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            // A response's destructor can re-enter this table.
+            let removed = self.table.requests.lock().remove(id);
+            drop(removed);
         }
     }
 }
@@ -268,7 +293,12 @@ impl ResponseToken {
             let object = data.book.get(data.sender, &guard)?;
             let actor = object.as_actor()?;
             let mut requests = actor.request_table().requests.lock();
-            requests.get_mut(data.request_id)?.remainder += 1;
+            // A queued envelope still needs its sender and id after cancellation.
+            if let Some(request) = requests.get_mut(data.request_id)
+                && request.remainder != 0
+            {
+                request.remainder += 1;
+            }
         }
 
         Some(data.clone())
@@ -327,6 +357,113 @@ impl<T> Drop for ResponseToken<T> {
 impl<T> fmt::Debug for ResponseToken<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResponseToken").finish()
+    }
+}
+
+#[cfg(test)]
+mod cancellation {
+    use std::sync::Arc;
+
+    use futures::{FutureExt, poll};
+
+    use crate::{Context, Envelope, Topology, errors::TryRecvError, init, message, msg};
+
+    #[message(ret = Arc<u32>)]
+    struct Query;
+
+    fn respond(ctx: &Context, envelope: Envelope, value: Arc<u32>) {
+        msg!(match envelope {
+            (Query, token) => ctx.respond(token, value),
+            _ => panic!("expected Query"),
+        });
+    }
+
+    #[tokio::test]
+    async fn test_cancel_during_send() {
+        init::do_start(Topology::empty(), false, |mut ctx, topology| async move {
+            let addr = ctx.addr();
+            let owner = topology.book.get_owned(addr).unwrap();
+            let table = owner.as_actor().unwrap().request_table();
+            ctx.set_mailbox_capacity(0);
+
+            let mut any = Box::pin(ctx.request_to(addr, Query).resolve());
+            let mut all = Box::pin(ctx.request_to(addr, Query).all().resolve());
+            assert!(poll!(&mut any).is_pending());
+            assert!(poll!(&mut all).is_pending());
+            assert_eq!(table.requests.lock().len(), 2);
+            drop(any);
+            drop(all);
+            assert!(table.requests.lock().is_empty());
+            assert!(matches!(ctx.try_recv().await, Err(TryRecvError::Empty)));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_cancel_while_waiting() {
+        init::do_start(Topology::empty(), false, |mut ctx, topology| async move {
+            let addr = ctx.addr();
+            let owner = topology.book.get_owned(addr).unwrap();
+            let table = owner.as_actor().unwrap().request_table();
+            let sender = ctx.pruned();
+            let mut first = Box::pin(sender.request_to(addr, Query).resolve());
+            assert!(poll!(&mut first).is_pending());
+            let late = ctx.try_recv().await.unwrap();
+            drop(first);
+            assert!(table.requests.lock().is_empty());
+
+            let mut next = Box::pin(sender.request_to(addr, Query).resolve());
+            assert!(poll!(&mut next).is_pending());
+            let fresh = ctx.try_recv().await.unwrap();
+            let copy = late.duplicate();
+            assert_eq!(copy.sender(), addr);
+            assert_eq!(copy.request_id(), late.request_id());
+            assert_ne!(late.request_id(), fresh.request_id());
+            respond(&ctx, late, Arc::new(1));
+            drop(copy);
+            assert!(poll!(&mut next).is_pending());
+            respond(&ctx, fresh.duplicate(), Arc::new(2));
+            let extra = fresh.duplicate();
+            assert_eq!(*next.now_or_never().unwrap().unwrap(), 2);
+            drop(extra);
+            assert!(table.requests.lock().is_empty());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_cancel_before_collecting_responses() {
+        init::do_start(Topology::empty(), false, |mut ctx, topology| async move {
+            let addr = ctx.addr();
+            let owner = topology.book.get_owned(addr).unwrap();
+            let table = owner.as_actor().unwrap().request_table();
+            let sender = ctx.pruned();
+            let mut all = Box::pin(sender.request_to(addr, Query).all().resolve());
+            assert!(poll!(&mut all).is_pending());
+            let late = ctx.try_recv().await.unwrap();
+            let value = Arc::new(1);
+            respond(&ctx, late.duplicate(), value.clone());
+            assert!(poll!(&mut all).is_pending());
+            assert_eq!(Arc::strong_count(&value), 2);
+            drop(all);
+            assert_eq!(Arc::strong_count(&value), 1);
+            assert!(table.requests.lock().is_empty());
+
+            let mut any = Box::pin(sender.request_to(addr, Query).resolve());
+            assert!(poll!(&mut any).is_pending());
+            let fresh = ctx.try_recv().await.unwrap();
+            respond(&ctx, late, value.clone());
+            assert!(poll!(&mut any).is_pending());
+            respond(&ctx, fresh, value.clone());
+            assert_eq!(Arc::strong_count(&value), 2);
+            drop(any);
+            assert_eq!(Arc::strong_count(&value), 1);
+            assert!(table.requests.lock().is_empty());
+        })
+        .await
+        .unwrap();
     }
 }
 

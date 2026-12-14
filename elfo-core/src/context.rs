@@ -1173,19 +1173,16 @@ impl<C: 'static, K, R: Request> RequestBuilder<'_, C, K, R, Any> {
         let this = self.context.actor_addr;
         let object = self.context.book.get_owned(this).expect("invalid addr");
         let actor = object.as_actor().expect("can be called only on actors");
-        let token =
+        let (pending, token) =
             actor
                 .request_table()
                 .new_request(self.context.book.clone(), scope::trace_id(), false);
-        let request_id = token.request_id();
-        let kind = MessageKind::RequestAny(token);
 
-        if !self.do_send(kind).await {
-            actor.request_table().cancel_request(request_id);
+        if !self.do_send(MessageKind::RequestAny(token)).await {
             return Err(RequestError::Failed);
         }
 
-        let mut responses = actor.request_table().wait(request_id).await;
+        let mut responses = pending.wait().await;
         debug_assert_eq!(responses.len(), 1);
         prepare_response::<R>(responses.pop().expect("missing response"))
     }
@@ -1198,21 +1195,17 @@ impl<C: 'static, K, R: Request> RequestBuilder<'_, C, K, R, All> {
         let this = self.context.actor_addr;
         let object = self.context.book.get_owned(this).expect("invalid addr");
         let actor = object.as_actor().expect("can be called only on actors");
-        let token =
+        let (pending, token) =
             actor
                 .request_table()
                 .new_request(self.context.book.clone(), scope::trace_id(), true);
-        let request_id = token.request_id();
-        let kind = MessageKind::RequestAll(token);
 
-        if !self.do_send(kind).await {
-            actor.request_table().cancel_request(request_id);
+        if !self.do_send(MessageKind::RequestAll(token)).await {
             return vec![Err(RequestError::Failed)];
         }
 
-        actor
-            .request_table()
-            .wait(request_id)
+        pending
+            .wait()
             .await
             .into_iter()
             .map(prepare_response::<R>)
